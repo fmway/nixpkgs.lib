@@ -168,6 +168,8 @@ checkConfigError() {
     fi
 }
 
+checkConfigOutput '^true$' config.result ./mkApply.nix
+
 # Shorthand meta attribute does not duplicate the config
 checkConfigOutput '^"one two"$' config.result ./shorthand-meta.nix
 

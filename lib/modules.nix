@@ -1220,7 +1220,61 @@ let
       '';
 
   # Merge definitions of a value of a given type.
-  mergeDefinitions = loc: type: defs: rec {
+  mergeDefinitions = loc: type: defs: let
+    isMkApply = def: def.value._type or "" == "apply";
+    hasMkApply = any isMkApply defsFinal;
+
+    defsApplied = merge: if hasMkApply then
+      let
+        fallbackDefs =
+          if length defsFinal == 1 then # prepend the definitions of the next-lower priority:
+            let
+              filtered = (processDefs defsFinal'.highestPrio).defsSorted;
+            in
+              if filtered == [ ] then
+                throw "Option `${showOption loc}` has one definition, but its a `mkApply` that thus has nothing to be applied to."
+              else
+                filtered ++ defsFinal
+          else
+            defsFinal;
+      in foldl' (prevDefs: def: (
+        # on each "apply", merge the previous defs and continue with the applied value
+        if !(isMkApply def) then prevDefs ++ [ def ] # (the `defs ++ [ def ]` is quadratic in `length defs`)
+        else if prevDefs == [ ] then [ ] # ignore mapper if all values are explicity ordered after it (see sortProperties)
+        else [ (def // { value = def.value.mapper (merge loc prevDefs); }) ]
+      )) [ ] fallbackDefs
+    else
+      defsFinal;
+
+    processDefs = excludePrio:
+      rec {
+        # Process mkMerge and mkIf properties.
+        defsNormalized = concatMap (
+            m:
+            map (
+              value:
+              if value._type or null == "definition" then
+                value
+              else
+                {
+                  inherit (m) file;
+                  inherit value;
+                }
+            ) (addErrorContext "while evaluating definitions from `${m.file}':" (dischargeProperties m.value))
+          ) defs;
+
+          # Process mkOverride properties.
+          defsFiltered = filterOverrides'' excludePrio defsNormalized;
+
+          # Sort mkOrder properties.
+          defsSorted =
+            # Avoid sorting if we don't have to.
+            if any (def: let type = def.value._type or ""; in type == "order" || type == "apply") defsFiltered.values then
+              sortProperties defsFiltered.values
+            else
+              defsFiltered.values;
+      };
+
     defsFinal' =
       # Fast path: the overwhelming majority of options have exactly one
       # definition whose value carries no property wrapper
@@ -1239,38 +1293,14 @@ let
           highestPrio = defaultOverridePriority;
         }
       else
-        let
-          # Process mkMerge and mkIf properties.
-          defsNormalized = concatMap (
-            m:
-            map (
-              value:
-              if value._type or null == "definition" then
-                value
-              else
-                {
-                  inherit (m) file;
-                  inherit value;
-                }
-            ) (addErrorContext "while evaluating definitions from `${m.file}':" (dischargeProperties m.value))
-          ) defs;
-
-          # Process mkOverride properties.
-          defsFiltered = filterOverrides' defsNormalized;
-
-          # Sort mkOrder properties.
-          defsSorted =
-            # Avoid sorting if we don't have to.
-            if any (def: def.value._type or "" == "order") defsFiltered.values then
-              sortProperties defsFiltered.values
-            else
-              defsFiltered.values;
-        in
+        let inherit (processDefs null) defsSorted defsFiltered; in
         {
           values = defsSorted;
           inherit (defsFiltered) highestPrio;
         };
     defsFinal = defsFinal'.values;
+  in rec {
+    inherit defsFinal defsFinal';
 
     # Type-check the remaining definitions, and merge them. Or throw if no definitions.
     mergedValue =
@@ -1282,8 +1312,13 @@ let
             throw "A definition for option `${showOption loc}' is not of type `${type.description}'. TypeError: ${checkedAndMerged.headError.message}"
           else
             checkedAndMerged.value
-        else if all (def: type.check def.value) defsFinal then
-          type.merge loc defsFinal
+        else if (
+          if hasMkApply then # (this is really just small performance optimization)
+            all (def: isMkApply def || type.check def.value) defsFinal
+          else
+            all (def: type.check def.value) defsFinal
+        ) then
+          type.merge loc (defsApplied type.merge) # (defsApplied ... == defsFinal without mkApply)
         else
           let
             allInvalid = filter (def: !type.check def.value) defsFinal;
@@ -1313,11 +1348,14 @@ let
         (
           if type.merge ? v2 then
             let
+              doMerge = loc: defs: (type.merge.v2 {
+                inherit loc defs;
+              }).value;
               # Check for v2 merge coherence
               r = checkV2MergeCoherence loc type (
                 type.merge.v2 {
                   inherit loc;
-                  defs = defsFinal;
+                  defs = defsApplied doMerge; # (= defsFinal without mkApply)
                 }
               );
             in
@@ -1450,7 +1488,8 @@ let
   */
   filterOverrides = defs: (filterOverrides' defs).values;
 
-  filterOverrides' =
+  filterOverrides' = filterOverrides'' null; 
+  filterOverrides'' = excludePrio:
     let
       getPrio =
         def: if def.value._type or "" == "override" then def.value.priority else defaultOverridePriority;
@@ -1459,14 +1498,14 @@ let
     in
     defs:
     # Optimize for the singleton case, equivalent to the `else` clause.
-    if length defs == 1 then
+    if excludePrio == null && length defs == 1 then
       {
         values = map strip defs;
         highestPrio = getPrio (head defs);
       }
     else
       let
-        highestPrio = foldl' (prio: def: min (getPrio def) prio) 9999 defs;
+        highestPrio = foldl' (prio: def: min (getPrio def) prio) 9999 (if excludePrio == null then defs else filter (def: getPrio def != excludePrio) defs);
       in
       {
         values = concatMap (def: if getPrio def == highestPrio then [ (strip def) ] else [ ]) defs;
@@ -1498,7 +1537,11 @@ let
         else
           def;
       defs' = map strip defs;
-      compare = a: b: (a.priority or defaultOrderPriority) < (b.priority or defaultOrderPriority);
+      # mkApply mappers are sorted after other elements of the same priority.
+      compare = a: b: let # lessThan
+        a' = a.priority or defaultOrderPriority;
+        b' = b.priority or defaultOrderPriority;
+      in a' < b' || (a' == b' && (a.value._type or "" != "apply" && b.value._type or "" == "apply"));
     in
     sort compare defs';
 
@@ -1711,6 +1754,8 @@ let
   mkBefore = mkOrder 500;
   defaultOrderPriority = 1000;
   mkAfter = mkOrder 1500;
+
+  mkApply = mapper: { _type = "apply"; inherit mapper; };
 
   # Convenient property used to transfer all definitions and their
   # properties from one option to another. This property is useful for
@@ -2424,6 +2469,7 @@ private
     mkAliasIfDef
     mkAliasOptionModule
     mkAliasOptionModuleMD
+    mkApply
     mkAssert
     mkBefore
     mkChangedOptionModule
